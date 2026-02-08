@@ -1,0 +1,136 @@
+# Implement functions to parse and filter Polymarket markets.
+# Only sports markets with clear settlement rules are allowed.
+
+from __future__ import annotations
+
+from typing import Any, Dict, Iterable, List, Optional
+
+from config.settings import ONLY_SPORTS_MARKETS, SKIP_RESOLVED_MARKETS
+
+
+def _to_lower_str(value: Any) -> Optional[str]:
+	if value is None:
+		return None
+	try:
+		text = str(value).strip().lower()
+		return text if text else None
+	except Exception:
+		return None
+
+
+def _extract_markets(payload: Any) -> List[Dict[str, Any]]:
+	if payload is None:
+		return []
+	if isinstance(payload, list):
+		return [item for item in payload if isinstance(item, dict)]
+	if isinstance(payload, dict):
+		# Check common container keys, including Polymarket's 'data' key
+		for key in ("data", "markets", "results", "items"):
+			value = payload.get(key)
+			if isinstance(value, list):
+				return [item for item in value if isinstance(item, dict)]
+		return [payload]
+	return []
+
+
+def is_market_open(market: Dict[str, Any]) -> bool:
+	# Polymarket uses 'active' and 'closed' fields
+	if market.get("active") is True and market.get("closed") is False:
+		return True
+	# Also check accepting_orders flag
+	if market.get("accepting_orders") is True:
+		return True
+	# Legacy checks
+	if market.get("is_open") is True or market.get("isOpen") is True:
+		return True
+	status = _to_lower_str(market.get("status"))
+	return status in {"open", "active", "trading"}
+
+
+def is_market_resolved(market: Dict[str, Any]) -> bool:
+	# Polymarket uses 'closed' field
+	if market.get("closed") is True:
+		return True
+	# Also check archived flag
+	if market.get("archived") is True:
+		return True
+	# Legacy checks
+	for key in ("resolved", "is_resolved", "isResolved", "is_closed", "isClosed"):
+		value = market.get(key)
+		if isinstance(value, bool) and value:
+			return True
+	status = _to_lower_str(market.get("status"))
+	return status in {"resolved", "settled", "closed"}
+
+
+def is_sports_market(market: Dict[str, Any]) -> bool:
+	if market.get("is_sports") is True:
+		return True
+	category = _to_lower_str(market.get("category"))
+	if category in {"sports", "sport"}:
+		return True
+	tags = market.get("tags")
+	if isinstance(tags, list):
+		for tag in tags:
+			if isinstance(tag, str) and _to_lower_str(tag) in {"sports", "sport"}:
+				return True
+			if isinstance(tag, dict) and _to_lower_str(tag.get("name")) in {"sports", "sport"}:
+				return True
+	
+	# Polymarket doesn't have explicit sports tags, so check question/description for sports keywords
+	question = _to_lower_str(market.get("question") or "")
+	description = _to_lower_str(market.get("description") or "")
+	combined = f"{question} {description}"
+	
+	# Common sports keywords
+	sports_keywords = [
+		"nfl", "nba", "mlb", "nhl", "mls", "uefa", "premier league", "champions league",
+		"super bowl", "world cup", "olympics", "fifa", "basketball", "football", "soccer",
+		"baseball", "hockey", "tennis", "boxing", "mma", "ufc", "f1", "formula 1",
+		"game", "match", "playoff", "championship", "league", "tournament", "win", "score"
+	]
+	
+	return any(keyword in combined for keyword in sports_keywords)
+
+
+def has_clear_settlement_rules(market: Dict[str, Any]) -> bool:
+	# Conservative placeholder: require explicit rules or description fields.
+	rules = market.get("rules") or market.get("resolution_rules") or market.get("resolutionRules")
+	description = market.get("description") or market.get("question")
+	return bool(rules) and bool(description)
+
+
+def filter_open_sports_markets(payload: Any) -> List[Dict[str, Any]]:
+	"""Extract and return only open, unresolved sports markets.
+
+	This is intentionally conservative and will skip anything ambiguous.
+	"""
+
+	markets = _extract_markets(payload)
+	print(f"[DEBUG] Extracted {len(markets)} markets from payload")
+	if markets:
+		print(f"[DEBUG] Sample market keys: {list(markets[0].keys())[:15]}")
+		print(f"[DEBUG] Sample market tags: {markets[0].get('tags', 'NO TAGS')}")
+		print(f"[DEBUG] Sample market category: {markets[0].get('category', 'NO CATEGORY')}")
+		print(f"[DEBUG] Sample market active: {markets[0].get('active')}")
+		print(f"[DEBUG] Sample market closed: {markets[0].get('closed')}")
+		print(f"[DEBUG] Sample market accepting_orders: {markets[0].get('accepting_orders')}")
+	filtered: List[Dict[str, Any]] = []
+	skip_reasons: Dict[str, int] = {}
+	for market in markets:
+		if ONLY_SPORTS_MARKETS and not is_sports_market(market):
+			skip_reasons["not_sports"] = skip_reasons.get("not_sports", 0) + 1
+			continue
+		if not is_market_open(market):
+			skip_reasons["not_open"] = skip_reasons.get("not_open", 0) + 1
+			continue
+		if SKIP_RESOLVED_MARKETS and is_market_resolved(market):
+			skip_reasons["resolved"] = skip_reasons.get("resolved", 0) + 1
+			continue
+		if not has_clear_settlement_rules(market):
+			skip_reasons["no_rules"] = skip_reasons.get("no_rules", 0) + 1
+			continue
+		filtered.append(market)
+	if skip_reasons:
+		print(f"[DEBUG] Skip reasons: {skip_reasons}")
+	return filtered
